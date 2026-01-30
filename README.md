@@ -1,3 +1,8 @@
+This is a small server that you can use with github actions, or similar means, to sign code remotely. It basically accepts a .zip file of unzigned files, signs them, then sends them back as a .zip file. 
+
+
+## setup
+
 Create a .env file with the following variables:
 
 ```
