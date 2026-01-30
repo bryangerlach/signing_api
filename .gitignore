@@ -1,0 +1,5 @@
+*.pyc
+*.zip
+env/
+*.sqlite3
+*.env
