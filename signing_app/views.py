@@ -1,61 +1,144 @@
-from django.http import HttpResponse, JsonResponse
+import hmac
+import io
+import logging
 import os
 import subprocess
 import tempfile
+import threading
 import zipfile
+from django.http import FileResponse, HttpResponse, JsonResponse
+from django.views.decorators.csrf import csrf_exempt
 
 from signing_api import settings
+
+logger = logging.getLogger(__name__)
+
+# Mutex to ensure only ONE signtool command interacts with the USB token at a time
+SIGNING_LOCK = threading.Lock()
+
+# Supported PE extensions that signtool can process
+SIGNABLE_EXTENSIONS = {".exe", ".dll", ".sys"}
+
+# Timestamp servers to try in sequence if one times out
+TIMESTAMP_SERVERS = [
+    "http://timestamp.sectigo.com",
+    "http://timestamp.digicert.com",
+    "http://rfc3161timestamp.globalsign.com/advanced",
+]
+
 
 def health_check(request):
     return JsonResponse({"status": "ok"})
 
-def sign_files(request):
-    if request.method == 'POST':
-        # 1. API Key Authentication
+
+def is_signable_pe(file_path):
+    """Verifies the extension and checks for the PE DOS header ('MZ')."""
+    _, ext = os.path.splitext(file_path.lower())
+    if ext not in SIGNABLE_EXTENSIONS:
+        return False
+
+    try:
+        with open(file_path, "rb") as f:
+            header = f.read(2)
+            return header == b"MZ"
+    except OSError:
+        return False
+
+
+def run_signtool_with_retries(file_path):
+    """Runs signtool with timestamp server fallbacks and retry logic."""
+    for ts_url in TIMESTAMP_SERVERS:
+        command = [
+            "signtool",
+            "sign",
+            "/f", settings.CER_FILE_PATH,
+            "/csp", "eToken Base Cryptographic Provider",
+            "/k", settings.TOKEN_PASSWD,
+            "/tr", ts_url,
+            "/td", "sha256",
+            "/fd", "sha256",
+            file_path,
+        ]
+
         try:
-            api_key = request.headers.get('X-API-KEY') 
-            if api_key != settings.API_KEY:
-                return HttpResponse("Invalid API Key", status=401) 
-        except KeyError:
-            return HttpResponse("Missing API Key", status=401)
+            # Capture output to avoid polluting logs and capture diagnostic errors
+            res = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=45,  # prevents hung timestamp requests from freezing the server
+            )
+            logger.info("Successfully signed %s using %s", os.path.basename(file_path), ts_url)
+            return True
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+            stderr = getattr(err, "stderr", str(err))
+            logger.warning("Signtool failed with %s: %s", ts_url, stderr)
 
-        # 2. File Handling 
-        zip_file = request.FILES['file'] 
-        
-        # Create a temporary directory to extract the files
+    return False
+
+
+@csrf_exempt
+def sign_files(request):
+    if request.method != "POST":
+        return HttpResponse("Method Not Allowed", status=405)
+
+    # API Key Authentication
+    api_key = request.headers.get("X-API-KEY", "")
+    if not hmac.compare_digest(api_key, getattr(settings, "API_KEY", "")):
+        return HttpResponse("Unauthorized", status=401)
+
+    # file Validation
+    if "file" not in request.FILES:
+        return HttpResponse("Missing 'file' in multipart upload", status=400)
+
+    uploaded_zip = request.FILES["file"]
+
+    try:
         with tempfile.TemporaryDirectory() as tempdir:
-            # Extract the ZIP file
-            with zipfile.ZipFile(zip_file, 'r') as zip_ref:
-                zip_ref.extractall(tempdir)
+            try:
+                with zipfile.ZipFile(uploaded_zip, "r") as zip_ref:
+                    for member in zip_ref.namelist():
+                        target_path = os.path.abspath(os.path.join(tempdir, member))
+                        if not target_path.startswith(os.path.abspath(tempdir)):
+                            return HttpResponse("Malformed ZIP archive path traversal", status=400)
+                    zip_ref.extractall(tempdir)
+            except zipfile.BadZipFile:
+                return HttpResponse("Invalid ZIP archive", status=400)
 
-            # 3. Sign Files
-            for file_name in os.listdir(tempdir):
-                file_path = os.path.join(tempdir, file_name)
-                try:
-                    command = [
-                        "signtool",
-                        "sign",
-                        '/f', settings.CER_FILE_PATH,
-                        '/csp', 'eToken Base Cryptographic Provider',
-                        '/k', settings.TOKEN_PASSWD,
-                        '/tr', 'http://timestamp.sectigo.com',
-                        '/td', 'sha256',
-                        '/fd', 'sha256',
-                        file_path
-                    ]
-                    subprocess.run(command, check=True)
-                except subprocess.CalledProcessError as e:
-                    return HttpResponse(f"Error signing {file_name}: {e}", status=500)
+            # sign each file while locking
+            with SIGNING_LOCK:
+                for root, _, files in os.walk(tempdir):
+                    for file_name in files:
+                        full_path = os.path.join(root, file_name)
+                        
+                        if is_signable_pe(full_path):
+                            success = run_signtool_with_retries(full_path)
+                            if not success:
+                                return HttpResponse(
+                                    f"Code signing failed for: {file_name}",
+                                    status=500,
+                                )
 
-            # 4. Return Signed Files (as ZIP archive)
-            zip_file_path = 'signed_files.zip' 
-            with zipfile.ZipFile(zip_file_path, 'w') as zip_obj:
-                for file_name in os.listdir(tempdir):
-                    filepath = os.path.join(tempdir, file_name)
-                    zip_obj.write(filepath, arcname=os.path.basename(filepath))
+            # build zip in memory for sending back
+            in_memory_zip = io.BytesIO()
+            with zipfile.ZipFile(in_memory_zip, "w", zipfile.ZIP_DEFLATED) as zip_out:
+                for root, _, files in os.walk(tempdir):
+                    for file_name in files:
+                        full_path = os.path.join(root, file_name)
+                        # retain relative directory structure inside the zip
+                        relative_path = os.path.relpath(full_path, tempdir)
+                        zip_out.write(full_path, arcname=relative_path)
 
-            response = HttpResponse(open(zip_file_path, 'rb'), content_type='application/zip')
-            response['Content-Disposition'] = 'attachment; filename="signed_files.zip"'
+            in_memory_zip.seek(0)
+            response = FileResponse(
+                in_memory_zip,
+                content_type="application/zip",
+                as_attachment=True,
+                filename="signed_files.zip",
+            )
             return response
 
-    return HttpResponse("Invalid request method", status=405)
+    except Exception as exc:
+        logger.exception("Unexpected error processing signing payload: %s", exc)
+        return HttpResponse("Internal server error processing payload", status=500)
