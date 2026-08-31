@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 SIGNING_LOCK = threading.Lock()
 
 # Supported PE extensions that signtool can process
-SIGNABLE_EXTENSIONS = {".exe", ".dll", ".sys"}
+SIGNABLE_EXTENSIONS = {".exe", ".dll", ".sys", ".msi"}
 
 # Timestamp servers to try in sequence if one times out
 TIMESTAMP_SERVERS = [
